@@ -105,3 +105,19 @@ sys_uptime(void)
   release(&tickslock);
   return xticks;
 }
+
+uint64
+sys_interpose(void)
+{
+  int mask;
+  char path[MAXPATH];
+  struct proc *p = myproc();
+
+  argint(0, &mask);              // 获取 mask 参数
+  argstr(1, path, MAXPATH);      // 获取 path 参数
+
+  p->interpose_mask = mask;      // 保存到当前进程
+  safestrcpy(p->interpose_path, path, MAXPATH);  // 保存路径
+
+  return 0;
+}

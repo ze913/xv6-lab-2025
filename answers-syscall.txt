@@ -1,0 +1,28 @@
+Q1: 查看 backtrace 输出，哪个函数调用了syscall？
+
+答：usertrap() 函数，位于 kernel/trap.c:68。调用链为：用户态 ecall → uservec (trampoline.S) → usertrap() → syscall()。栈帧 #2 的地址 `0x3ffffff0b0` 位于 trampoline 页，这是用户态和内核态之间的跳板代码。
+
+Q2: p->trapframe->a7 的值是多少？这个值代表什么？
+
+答：a7 = 0xf（十进制 15），对应 SYS_open 系统调用号。如果查看 user/init.c 的汇编代码（user/init.asm），可以看到 li a7, 15` 后面紧跟 `ecall`，证实 init 进程正在调用 open 系统调用。在 RISC-V 调用约定中，`a7` 寄存器专门用来传递系统调用号。
+
+Q3: 输入 p /x $sstatus 查看特权寄存器。CPU 之前处于什么模式？
+
+答：$sstatus = 0x2000000022。SPP 位（bit 8）= 0，表示 CPU 之前处于 User mode（用户态）。这是正常的——进程在用户态通过 `ecall` 陷入内核，SPP 记录了进入 supervisor 模式之前的特权级别。
+
+Q4: 将 num = p->trapframe->a7; 改为 num = * (int *) 0;，内核在哪里 panic？
+
+答：内核在 kernel/syscall.c 中执行 num = * (int *) 0; 时 panic。panic 输出：
+
+scause=0xd sepc=0x80002c08 stval=0x0
+panic: kerneltrap
+
+在 kernel/kernel.asm 中搜索 0x80002c08（第 4409 行），对应汇编指令为 mv s1, a0。寄存器 s1 对应变量 p（struct proc *p = myproc()` 的结果），紧随其后的 load 指令从地址 0 取数据给 `num` 时触发异常。
+
+Q5: 内核为什么崩溃？地址 0 在内核地址空间中映射了吗？
+
+答：内核崩溃原因是试图访问地址 0，但地址 0 在内核页表中没有映射（xv6 内核虚拟地址从 `KERNBASE = 0x80000000` 开始）。`scause=0xd`（Load Page Fault）和 `stval=0x0` 确认了是访问地址 0 导致的缺页异常。
+
+Q6: panic 时运行的是哪个进程？它的 pid 是多少？
+
+答：进程名 `init`，pid 为 1。

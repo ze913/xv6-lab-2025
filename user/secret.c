@@ -5,8 +5,6 @@
 
 #define DATASIZE (8*4096)
 
-char data[DATASIZE];
-
 int
 main(int argc, char *argv[])
 {
@@ -15,10 +13,17 @@ main(int argc, char *argv[])
     exit(1);
   }
 
-  strcpy(data, "This may help.");
+  // 在堆上分配 8 页内存，data 指向堆虚拟地址
+  char *data = sbrk(DATASIZE);
+  if(data == (char*)-1){
+    printf("sbrk fail\n");
+    exit(1);
+  }
 
+  strcpy(data, "This may help.");
   strcpy(data + 16, argv[1]);
 
+  // 进程退出前主动缩堆，把堆物理页释放进内核空闲链表
+  sbrk(-DATASIZE);
   exit(0);
 }
-

@@ -289,6 +289,9 @@ kfork(void)
 
   pid = np->pid;
 
+  np->interpose_mask = p->interpose_mask;  // 子进程继承 sandbox 限制
+  safestrcpy(np->interpose_path, p->interpose_path, MAXPATH);
+
   release(&np->lock);
 
   acquire(&wait_lock);
