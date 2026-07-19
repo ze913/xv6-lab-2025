@@ -1,0 +1,22 @@
+Q1: 对于 print_pgtbl 输出中 perm=0x5B 的页表项，解释它的权限位和逻辑内容。
+
+答：perm=0x5B = PTE_V | PTE_R | PTE_X | PTE_U | PTE_D。这是用户代码段（text）页面，用户态可读、可执行、不可写。这些页面通过 exec() 从 ELF 文件加载，存放进程的机器指令。
+
+Q2: perm=0x17 的页表项代表什么？（va=0x2000）
+
+答：perm=0x17 = PTE_V | PTE_R | PTE_W | PTE_U。这是用户数据页（data/bss 起始），用户态可读可写但不可执行（X=0）。与代码段不同，数据段允许写操作。A/D 位未置位是因为该页尚未被硬件访问过（新进程刚 exec 完，数据段还未被实际读写）。
+
+Q3: perm=0x7 的页表项为何没有 PTE_U 位？（va=0x3000）
+
+答：perm=0x7 = PTE_V | PTE_R | PTE_W。PTE_U=0 表示用户态不可访问。这是栈守卫页（guard page），xv6 在用户栈下方放置此页并通过 `uvmclear()` 清除 PTE_U，用户程序一旦栈溢出访问到此页就会触发 page fault 被内核杀死。
+
+Q4: perm=0xD7 的页表项代表什么？（va=0x4000）
+
+答：perm=0xD7 = PTE_V | PTE_R | PTE_W | PTE_U | PTE_A | PTE_D。与 0x17 的区别在于 A/D 位已被硬件置位，说明此页已被访问和写入过。这是用户栈首页，exec 时已初始化栈内容（argv、argc 等），所以 A/D 位均为 1。
+
+Q5: perm=0xC7（TRAPFRAME）和 perm=0x4B（TRAMPOLINE）为什么不设置 PTE_U？
+
+答：两者都不设 PTE_U 是因为它们包含内核敏感数据：
+
+- TRAPFRAME（perm=0xC7）：保存用户寄存器，包含内核栈指针等敏感信息，用户只读也不行
+- TRAMPOLINE（perm=0x4B）：内核和用户态切换的蹦床代码，用户态可在此页上执行，但不能读写

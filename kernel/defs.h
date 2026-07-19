@@ -66,6 +66,9 @@ void            ireclaim(int);
 void*           kalloc(void);
 void            kfree(void *);
 void            kinit(void);
+void            superfree(void *pa);
+void            superinit();
+void *          superalloc(void);
 
 // log.c
 void            initlog(int, struct superblock*);
@@ -190,6 +193,7 @@ void            vmprint(pagetable_t);
 #endif
 #ifdef LAB_PGTBL
 pte_t*          pgpte(pagetable_t, uint64);
+void            superpage_demote(pagetable_t, uint64);
 #endif
 
 // plic.c

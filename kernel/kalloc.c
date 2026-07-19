@@ -1,6 +1,8 @@
 // Physical memory allocator, for user processes,
 // kernel stacks, page-table pages,
 // and pipe buffers. Allocates whole 4096-byte pages.
+#define NSUPERPAGES 8
+#define SUPERPG_NUM NSUPERPAGES
 
 #include "types.h"
 #include "param.h"
@@ -23,11 +25,34 @@ struct {
   struct run *freelist;
 } kmem;
 
+// 超级页分配器：管理 2MB 物理块
+struct superrun {
+  struct superrun *next;
+};
+
+struct {
+  struct spinlock lock;
+  struct superrun *freelist;
+} supermem;
+
+
 void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
-  freerange(end, (void*)PHYSTOP);
+  // Reserve space for NSUPERPAGES superpages at the top of physical memory
+  freerange(end, (void*)(PHYSTOP - NSUPERPAGES * SUPERPGSIZE));
+}
+
+void
+superinit()
+{
+  initlock(&supermem.lock, "supermem");
+  // 从 PHYSTOP 往下预留 NSUPERPAGES 个 2MB 区域
+  char *p = (char*)PHYSTOP - NSUPERPAGES * SUPERPGSIZE;
+  for(int i = 0; i < NSUPERPAGES; i++){
+    superfree(p + i * SUPERPGSIZE);
+  }
 }
 
 void
@@ -79,4 +104,32 @@ kalloc(void)
   if(r)
     memset((char*)r, 5, PGSIZE); // fill with junk
   return (void*)r;
+}
+
+void *
+superalloc(void)
+{
+  struct superrun *r;
+  acquire(&supermem.lock);
+  r = supermem.freelist;
+  if(r)
+    supermem.freelist = r->next;
+  release(&supermem.lock);
+  if(r)
+    memset((char*)r, 5, SUPERPGSIZE); // fill with junk
+  return (void*)r;
+}
+
+void
+superfree(void *pa)
+{
+  struct superrun *r;
+  if(((uint64)pa % SUPERPGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
+    panic("superfree");
+  memset(pa, 1, SUPERPGSIZE); // fill with junk
+  r = (struct superrun*)pa;
+  acquire(&supermem.lock);
+  r->next = supermem.freelist;
+  supermem.freelist = r;
+  release(&supermem.lock);
 }
