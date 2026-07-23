@@ -82,11 +82,26 @@ usertrap(void)
 
   // give up the CPU if this is a timer interrupt.
   if(which_dev == 2)
-    yield();
+    {
+  if(p->alarm_interval > 0) {
+    p->alarm_ticks++;
+    if(p->alarm_ticks >= p->alarm_interval &&
+       p->alarm_in_handler == 0) {
+      // save current trapframe
+      p->alarm_saved = *(p->trapframe);
+      // redirect epc to return to handler
+      p->trapframe->epc = (uint64)p->alarm_handler;
+      // reset tick count
+      p->alarm_ticks = 0;
+      // mark in handler to prevent reentry
+      p->alarm_in_handler = 1;
+    }
+  }
+  yield();
+}
 
   prepare_return();
 
-  // the user page table to switch to, for trampoline.S
   uint64 satp = MAKE_SATP(p->pagetable);
 
   // return to trampoline.S; satp value in a0.

@@ -65,6 +65,7 @@ sys_sbrk(void)
 uint64
 sys_pause(void)
 {
+  backtrace();
   int n;
   uint ticks0;
 
@@ -104,4 +105,36 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
+}
+
+
+uint64
+sys_sigreturn(void)
+{
+  struct proc *p = myproc();
+
+  // 恢复被中断前的 trapframe
+  *(p->trapframe) = p->alarm_saved;
+  // 清除 handler 中标记
+  p->alarm_in_handler = 0;
+
+  // 返回被中断前的 a0（重要！test3 要求 a0 不被修改）
+  return p->trapframe->a0;
+}
+
+uint64
+sys_sigalarm(void)
+{
+  int interval;
+  uint64 handler;
+  struct proc *p = myproc();
+
+  argint(0, &interval);
+  argaddr(1, &handler);
+
+  p->alarm_interval = interval;
+  p->alarm_handler = (void (*)(void))handler;
+  p->alarm_ticks = 0;
+
+  return 0;
 }

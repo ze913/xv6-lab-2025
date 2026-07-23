@@ -94,7 +94,13 @@ struct proc {
 
   // wait_lock must be held when using this:
   struct proc *parent;         // Parent process
+  int alarm_interval;             // 闹钟间隔（ticks），0 = 关闭
+  void (*alarm_handler)(void);    // 用户态 handler 函数地址
+  int alarm_ticks;                // 距离上次调用已过的 ticks 数
 
+  // 保存被中断时的 trapframe（用于 sigreturn 恢复）
+  struct trapframe alarm_saved;   // 保存的 trapframe 副本
+  int alarm_in_handler;           // 是否正在 handler 中（防止重入）
   // these are private to the process, so p->lock need not be held.
   uint64 kstack;               // Virtual address of kernel stack
   uint64 sz;                   // Size of process memory (bytes)

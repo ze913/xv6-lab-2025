@@ -139,6 +139,7 @@ panic(char *s)
   panicking = 1;
   printf("panic: ");
   printf("%s\n", s);
+  backtrace(); 
   panicked = 1; // freeze uart output from other CPUs
   for(;;)
     ;
@@ -148,4 +149,27 @@ void
 printfinit(void)
 {
   initlock(&pr.lock, "pr");
+}
+
+void
+backtrace(void)
+{
+  printf("backtrace:\n");
+  uint64 fp = r_fp();
+  uint64 bottom = PGROUNDDOWN(fp);
+
+  while (fp < bottom + PGSIZE && fp >= bottom) {
+    // 返回地址位于 fp - 8
+    uint64 ra = *(uint64 *)(fp - 8);
+    printf("%p\n", (void*)ra);
+
+    // 上一帧指针位于 fp - 16
+    uint64 prev_fp = *(uint64 *)(fp - 16);
+
+    // 检查是否还在同一页内（防止无限循环）
+    if (prev_fp <= fp || prev_fp < bottom || prev_fp >= bottom + PGSIZE)
+      break;
+
+    fp = prev_fp;
+  }
 }

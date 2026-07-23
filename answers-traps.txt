@@ -1,0 +1,35 @@
+Q1: Which registers contain arguments to functions? For example, which register holds 13 in main's call to printf?
+答：RISC-V 调用约定中，函数参数通过 `a0`～`a7` 寄存器传递（前 8 个参数）。从 `call.asm` 中 `main` 的汇编：
+li a2, 13明确显示第3个参数13由寄存器a2传递。
+
+Q2: Where is the call to function f in the assembly code for main? Where is the call to g?**
+答：编译器将f和g全部内联：
+- **g → f**：`f` 的汇编中没有 `jal g`，而是直接包含addiw a0, a0, 3。
+- **f → main**main中更没有jal f。编译器将f(8)+1常量折叠为 `li a1, 12。
+结论：编译器进行了函数内联 + 常量折叠，main 中没有 f 的 call，f 中没有 g 的 call。
+
+Q3: At what address is the function printf located?
+答：从main中的跳转指令jal b00 <printf>可知printf的地址是0xb00。
+
+Q4: What value is in the register ra just after the jalr to printf in main?
+
+答：`jal` 指令执行后会将**下一条指令的地址**存入 `ra`。在 `main` 中：
+  68:    299000ef        jal     b00 <printf>   ← jal 位于 0x68
+  6c:    00000513        li      a0, 0          ← 下一条指令在 0x6c
+因此 `ra` 的值是 **`0x6c`**（返回后从这里继续执行 `exit(0)`）。
+
+Q5: 大小端分析
+unsigned int i = 0x00646c72;
+printf("H%x Wo%s", 57616, (char *)&i);
+答：
+（a）小端输出：`He110 World`
+- `57616 = 0xe110`，所以 `H%x` → `He110`
+- `i = 0x00646c72`，小端下内存从低地址到高地址依次为：`0x72`('r') `0x6c`('l') `0x64`('d') `0x00`('\0')，构成字符串 `"rld"`
+（b）大端下的 `i` 值：`i = 0x726c6400`
+- 大端下 `0x00646c72` 在内存中是 `0x00` `0x64` `0x6c` `0x72` = `"\0dlr"`，第一字节是 `\0`
+- 要得到 `"rld"` 字符串，需要逆序：`i = 0x726c6400`
+- `57616` 是直接作为整数参数传递的，与字节序无关，**不需要改变**
+
+Q6: printf("x=%d y=%d", 3) 的输出与原因
+答：`y=` 后打印的是**一个不确定的垃圾值（garbage value）**。
+原因：调用者只传递了 2 个参数（`a0` = 格式字符串，`a1` = `3`），但 `printf` 的格式字符串要求 3 个参数（`x`→`a1`，`y`→`a2`）。`printf` 从 `a2` 寄存器读取 `y` 的值，但调用者并未设置 `a2`，因此读取到的是 `a2` 中残留的上一次计算的结果。这是 C 语言中典型的**未定义行为（undefined behavior）**。
