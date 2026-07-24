@@ -299,22 +299,27 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   pte_t *pte;
   uint64 pa, i;
   uint flags;
-  char *mem;
 
   for(i = 0; i < sz; i += PGSIZE){
     if((pte = walk(old, i, 0)) == 0)
-      continue;   // page table entry hasn't been allocated
+      continue;                                   // PTE 不存在，跳过
     if((*pte & PTE_V) == 0)
-      continue;   // physical page hasn't been allocated
+      continue;                                   // 物理页未分配，跳过
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
-      goto err;
+
+    // 清除写标志，设置 COW 标志
+    // 注意：原本只读的页（如代码段）保持只读，不加 COW
+    if((flags & PTE_W) && (flags & PTE_U)){
+      flags = (flags & ~PTE_W) | PTE_COW;         // 清除 W，设置 COW
+      *pte = PA2PTE(pa) | flags | PTE_V;           // 更新父进程 PTE
     }
+
+    // 子进程映射同一物理页（使用更新后的 flags）
+    if(mappages(new, i, PGSIZE, pa, flags) != 0)
+      goto err;
+
+    incref((void*)pa);                             // 引用计数 +1
   }
   return 0;
 
@@ -349,22 +354,28 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
     va0 = PGROUNDDOWN(dstva);
     if(va0 >= MAXVA)
       return -1;
-  
-    pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0) {
-      if((pa0 = vmfault(pagetable, va0, 0)) == 0) {
-        return -1;
-      }
-    }
 
     pte = walk(pagetable, va0, 0);
-    // forbid copyout over read-only user text pages.
+    if(pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_COW)){
+      // 页不存在/无效/COW → 调用 vmfault 分配或解析
+      if(vmfault(pagetable, va0, 15) == 0)
+        return -1;
+      // 重新 walk 获取更新后的 PTE，必须检查 NULL
+      if((pte = walk(pagetable, va0, 0)) == 0)
+        return -1;
+    }
+
+    // forbid copyout over read-only user pages (e.g. text segment)
     if((*pte & PTE_W) == 0)
       return -1;
-      
+
+    // forbid copyout over kernel-only pages (e.g. trapframe)
+    if((*pte & PTE_U) == 0)
+      return -1;
+
+    pa0 = PTE2PA(*pte);
     n = PGSIZE - (dstva - va0);
-    if(n > len)
-      n = len;
+    if(n > len) n = len;
     memmove((void *)(pa0 + (dstva - va0)), src, n);
 
     len -= n;
@@ -386,7 +397,7 @@ copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
     va0 = PGROUNDDOWN(srcva);
     pa0 = walkaddr(pagetable, va0);
     if(pa0 == 0) {
-      if((pa0 = vmfault(pagetable, va0, 0)) == 0) {
+      if((pa0 = vmfault(pagetable, va0, 13)) == 0) {
         return -1;
       }
     }
@@ -415,8 +426,11 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
   while(got_null == 0 && max > 0){
     va0 = PGROUNDDOWN(srcva);
     pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0)
-      return -1;
+    if(pa0 == 0) {
+      // 页不存在或懒分配，尝试 vmfault（读操作用 scause=13）
+      if((pa0 = vmfault(pagetable, va0, 13)) == 0)
+        return -1;
+    }
     n = PGSIZE - (srcva - va0);
     if(n > max)
       n = max;
@@ -450,26 +464,64 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 // returns 0 if va is invalid or already mapped, or if
 // out of physical memory, and physical address if successful.
 uint64
-vmfault(pagetable_t pagetable, uint64 va, int read)
+vmfault(pagetable_t pagetable, uint64 va, int scause)
 {
-  uint64 mem;
+  uint64 pa, mem;
+  pte_t *pte;
   struct proc *p = myproc();
 
   if (va >= p->sz)
     return 0;
+
   va = PGROUNDDOWN(va);
-  if(ismapped(pagetable, va)) {
-    return 0;
+  pte = walk(pagetable, va, 0);
+
+  // Case 1: PTE 不存在 → 懒分配（来自 lazy lab 的逻辑）
+  if (pte == 0 || (*pte & PTE_V) == 0){
+    mem = (uint64) kalloc();
+    if(mem == 0) return 0;
+    memset((void *)mem, 0, PGSIZE);
+    if(mappages(pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0){
+      kfree((void *)mem);
+      return 0;
+    }
+    sfence_vma();
+    return mem;
   }
-  mem = (uint64) kalloc();
-  if(mem == 0)
-    return 0;
-  memset((void *) mem, 0, PGSIZE);
-  if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
-    kfree((void *)mem);
-    return 0;
+
+  pa = PTE2PA(*pte);
+  uint flags = PTE_FLAGS(*pte);
+
+  // Case 2: COW 页
+  if ((flags & PTE_COW) && (flags & PTE_U)){
+    if (scause == 13){
+      // 读缺页 → COW 页可读，直接返回物理地址（不需要修改 PTE）
+      return pa;
+    }
+    if (scause == 15){
+      // 写缺页 → 真正的 COW 处理
+      // 如果引用计数 == 1，可以直接重用本页，不用分配新页
+      if (krefcnt((void*)pa) == 1){
+        // 只有自己引用，直接改回可写
+        *pte = PA2PTE(pa) | (flags & ~PTE_COW) | PTE_W | PTE_V;
+        sfence_vma();
+        return pa;
+      }
+
+      // 分配新页、复制、更新映射
+      mem = (uint64)kalloc();
+      if(mem == 0) return 0;
+      memmove((void*)mem, (void*)pa, PGSIZE);
+
+      // 新页是可写的，旧的物理页引用计数 -1
+      *pte = PA2PTE(mem) | (flags & ~PTE_COW) | PTE_W | PTE_V;
+      sfence_vma();
+      kfree((void*)pa);     // 旧页引用计数 -1
+      return mem;
+    }
   }
-  return mem;
+
+  return 0;  // 不可处理的缺页
 }
 
 int

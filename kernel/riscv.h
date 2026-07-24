@@ -40,7 +40,7 @@ w_mepc(uint64 x)
 }
 
 // Supervisor Status Register, sstatus
-
+#define PTE_COW (1L << 8)   // Copy-on-Write 标志（使用 RSW 位）
 #define SSTATUS_SPP (1L << 8)  // Previous mode, 1=Supervisor, 0=User
 #define SSTATUS_SPIE (1L << 5) // Supervisor Previous Interrupt Enable
 #define SSTATUS_UPIE (1L << 4) // User Previous Interrupt Enable

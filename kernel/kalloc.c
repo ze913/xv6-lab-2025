@@ -1,7 +1,6 @@
 // Physical memory allocator, for user processes,
 // kernel stacks, page-table pages,
 // and pipe buffers. Allocates whole 4096-byte pages.
-
 #include "types.h"
 #include "param.h"
 #include "memlayout.h"
@@ -14,6 +13,12 @@ void freerange(void *pa_start, void *pa_end);
 extern char end[]; // first address after kernel.
                    // defined by kernel.ld.
 
+// 引用计数数组：以物理页号索引
+#define PA2INDEX(pa) (((uint64)(pa)) / PGSIZE)
+#define MAX_PAGES (PHYSTOP / PGSIZE)
+
+int refcount[MAX_PAGES];          // 全局引用计数数组
+struct spinlock ref_lock;         // 保护引用计数的锁
 struct run {
   struct run *next;
 };
@@ -26,7 +31,9 @@ struct {
 void
 kinit()
 {
+ 
   initlock(&kmem.lock, "kmem");
+  initlock(&ref_lock, "refcount");
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -47,15 +54,23 @@ void
 kfree(void *pa)
 {
   struct run *r;
-
   if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
 
-  // Fill with junk to catch dangling refs.
+  acquire(&ref_lock);
+  int idx = PA2INDEX((uint64)pa);
+  if(refcount[idx] <= 0)
+    refcount[idx] = 1;  // bootstrap: first free during init
+  refcount[idx]--;
+  if(refcount[idx] > 0){
+    release(&ref_lock);
+    return;              // 还有引用，不释放
+  }
+  release(&ref_lock);
+
+  // refcount == 0，真正释放
   memset(pa, 1, PGSIZE);
-
   r = (struct run*)pa;
-
   acquire(&kmem.lock);
   r->next = kmem.freelist;
   kmem.freelist = r;
@@ -77,6 +92,28 @@ kalloc(void)
   release(&kmem.lock);
 
   if(r)
-    memset((char*)r, 5, PGSIZE); // fill with junk
+    {memset((char*)r, 5, PGSIZE); // fill with junk
+       acquire(&ref_lock);
+      refcount[PA2INDEX((uint64)r)] = 1;  // 初始引用计数 = 1
+      release(&ref_lock);
+    }
   return (void*)r;
+}
+
+// 获取引用计数
+int krefcnt(void *pa)
+{
+  int cnt;
+  acquire(&ref_lock);
+  cnt = refcount[PA2INDEX((uint64)pa)];
+  release(&ref_lock);
+  return cnt;
+}
+
+// 增加引用计数
+void incref(void *pa)
+{
+  acquire(&ref_lock);
+  refcount[PA2INDEX((uint64)pa)]++;
+  release(&ref_lock);
 }
