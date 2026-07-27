@@ -19,6 +19,29 @@ static uint8 host_mac[ETHADDR_LEN] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 };
 
 static struct spinlock netlock;
 
+
+#define UDP_MAXPORT     65535
+#define UDP_QUEUE_MAX   16    // 每端口最多排队 16 个数据包
+
+struct udp_packet {
+  struct udp_packet *next;    // 链表指针
+  char  *buf;                 // 整个以太网帧缓冲区（便于释放）
+  uint32 ip_src;              // 源 IP（主机字节序）
+  uint16 sport;               // 源端口（主机字节序）
+  uint8  *data;               // 指向 UDP 负载起始位置
+  int    len;                 // 负载长度
+};
+
+struct {
+  int bound;                  // 端口是否已绑定
+  struct spinlock lock;       // 保护此端口的锁
+  struct udp_packet *head;    // 队列头
+  struct udp_packet *tail;    // 队列尾
+  int nqueue;                 // 当前排队数量
+} ports[UDP_MAXPORT + 1];
+
+
+
 void
 netinit(void)
 {
@@ -37,7 +60,17 @@ sys_bind(void)
   //
   // Your code here.
   //
-
+  int port;
+  argint(0, &port);
+  
+  if(port < 0 || port > UDP_MAXPORT)
+    return -1;
+  
+  acquire(&ports[port].lock);
+  ports[port].bound = 1;
+  release(&ports[port].lock);
+  
+  return 0;
   return -1;
 }
 
@@ -77,7 +110,59 @@ sys_recv(void)
   //
   // Your code here.
   //
-  return -1;
+  int dport;
+  uint64 src_addr, sport_addr, buf_addr;
+  int maxlen;
+  struct proc *p = myproc();
+  
+  argint(0, &dport);
+  argaddr(1, &src_addr);
+  argaddr(2, &sport_addr);
+  argaddr(3, &buf_addr);
+  argint(4, &maxlen);
+  
+  if(dport < 0 || dport > UDP_MAXPORT)
+    return -1;
+  
+  acquire(&ports[dport].lock);
+  
+  // 等待直到有数据包到达
+  while(ports[dport].head == 0)
+    sleep(&ports[dport], &ports[dport].lock);
+  
+  // 取出队首
+  struct udp_packet *pkt = ports[dport].head;
+  ports[dport].head = pkt->next;
+  if(ports[dport].head == 0)
+    ports[dport].tail = 0;
+  ports[dport].nqueue--;
+  
+  release(&ports[dport].lock);
+  
+  // 拷贝数据到用户空间
+  int n = pkt->len;
+  if(n > maxlen) n = maxlen;
+  
+  if(copyout(p->pagetable, buf_addr, (char*)pkt->data, n) < 0){
+    kfree(pkt->buf);
+    kfree(pkt);
+    return -1;
+  }
+  
+  // 写回源 IP 和源端口
+  uint32 src = pkt->ip_src;
+  uint16 sport = pkt->sport;
+  if(copyout(p->pagetable, src_addr, (char*)&src, sizeof(src)) < 0 ||
+     copyout(p->pagetable, sport_addr, (char*)&sport, sizeof(sport)) < 0){
+    kfree(pkt->buf);
+    kfree(pkt);
+    return -1;
+  }
+  
+  kfree(pkt->buf);   // 释放以太网帧缓冲区
+  kfree(pkt);        // 释放队列节点
+  
+  return n;
 }
 
 // This code is lifted from FreeBSD's ping.c, and is copyright by the Regents
@@ -191,7 +276,66 @@ ip_rx(char *buf, int len)
   //
   // Your code here.
   //
+  struct eth *eth = (struct eth *)buf;
+  struct ip *ip = (struct ip *)(eth + 1);
   
+  // 只处理 UDP 协议
+  if(ip->ip_p != IPPROTO_UDP){
+    kfree(buf);
+    return;
+  }
+  
+  struct udp *udp = (struct udp *)(ip + 1);
+  
+  // 网络字节序转换
+  uint16 dport = ntohs(udp->dport);
+  
+  if(dport > UDP_MAXPORT){
+    kfree(buf);
+    return;
+  }
+  
+  acquire(&ports[dport].lock);
+  
+  if(!ports[dport].bound){
+    release(&ports[dport].lock);
+    kfree(buf);
+    return;
+  }
+  
+  // 队列已满，丢弃
+  if(ports[dport].nqueue >= UDP_QUEUE_MAX){
+    release(&ports[dport].lock);
+    kfree(buf);
+    return;
+  }
+  
+  // 分配队列节点
+  struct udp_packet *pkt = kalloc();
+  if(pkt == 0){
+    release(&ports[dport].lock);
+    kfree(buf);
+    return;
+  }
+  
+  pkt->buf = buf;                    // 保存以便后续释放
+  pkt->ip_src = ntohl(ip->ip_src);
+  pkt->sport = ntohs(udp->sport);
+  pkt->data = (uint8 *)(udp + 1);   // 指向 UDP 负载
+  pkt->len = ntohs(udp->ulen) - sizeof(struct udp);
+  pkt->next = 0;
+  
+  // 追加到队尾 (FIFO)
+  if(ports[dport].tail)
+    ports[dport].tail->next = pkt;
+  else
+    ports[dport].head = pkt;
+  ports[dport].tail = pkt;
+  ports[dport].nqueue++;
+  
+  wakeup(&ports[dport]);
+  release(&ports[dport].lock);
+
 }
 
 //
