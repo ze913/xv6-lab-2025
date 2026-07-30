@@ -21,12 +21,17 @@ struct run {
 struct {
   struct spinlock lock;
   struct run *freelist;
-} kmem;
+} kmem[NCPU];                            // 每个 CPU 一个空闲链表
+
+char kmem_lock_names[NCPU][8];           // 存储 "kmem0" ~ "kmem7"
 
 void
 kinit()
 {
-  initlock(&kmem.lock, "kmem");
+  for(int i = 0; i < NCPU; i++){
+    snprintf(kmem_lock_names[i], sizeof(kmem_lock_names[i]), "kmem%d", i);
+    initlock(&kmem[i].lock, kmem_lock_names[i]);
+  }
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -51,15 +56,17 @@ kfree(void *pa)
   if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
 
-  // Fill with junk to catch dangling refs.
   memset(pa, 1, PGSIZE);
 
   r = (struct run*)pa;
 
-  acquire(&kmem.lock);
-  r->next = kmem.freelist;
-  kmem.freelist = r;
-  release(&kmem.lock);
+  push_off();
+  int id = cpuid();
+  acquire(&kmem[id].lock);
+  r->next = kmem[id].freelist;
+  kmem[id].freelist = r;
+  release(&kmem[id].lock);
+  pop_off();
 }
 
 // Allocate one 4096-byte page of physical memory.
@@ -68,15 +75,35 @@ kfree(void *pa)
 void *
 kalloc(void)
 {
-  struct run *r;
+ struct run *r;
 
-  acquire(&kmem.lock);
-  r = kmem.freelist;
+  push_off();
+  int id = cpuid();
+  acquire(&kmem[id].lock);
+  r = kmem[id].freelist;
   if(r)
-    kmem.freelist = r->next;
-  release(&kmem.lock);
+    kmem[id].freelist = r->next;
+  release(&kmem[id].lock);
+
+  // 如果自己的链表为空，从其他 CPU 窃取
+  if(r == 0){
+    for(int i = 1; i < NCPU; i++){
+      int target = (id + i) % NCPU;      // 轮询其他 CPU
+      acquire(&kmem[target].lock);
+      r = kmem[target].freelist;
+      if(r){
+        // 窃取操作：拿走目标链表中的第一个空闲页
+        // 为了提高效率，可以一次窃取多页
+        kmem[target].freelist = r->next;
+        release(&kmem[target].lock);
+        break;
+      }
+      release(&kmem[target].lock);
+    }
+  }
+  pop_off();
 
   if(r)
-    memset((char*)r, 5, PGSIZE); // fill with junk
+    memset((char*)r, 5, PGSIZE);
   return (void*)r;
 }

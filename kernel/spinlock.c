@@ -56,6 +56,7 @@ initlock(struct spinlock *lk, char *name)
 #endif  
 }
 
+
 // Acquire the lock.
 // Loops (spins) until the lock is acquired.
 void
@@ -124,28 +125,51 @@ release(struct spinlock *lk)
 static void
 read_acquire_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
   acquire(&rwlk->l);
+  while (rwlk->readers == -1 || rwlk->waiting_writers > 0) {
+    release(&rwlk->l);
+    // Yield the internal lock briefly so other CPUs (writers or
+    // readers releasing their locks) can make progress.  Without a
+    // delay the CPU that just released the lock has a cache-line
+    // advantage and can starve everyone else.
+    for (volatile int k = 0; k < 100; k++)
+      ;
+    acquire(&rwlk->l);
+  }
+  rwlk->readers++;
+  release(&rwlk->l);
 }
 
 static void
 read_release_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
+  acquire(&rwlk->l);
+  rwlk->readers--;
   release(&rwlk->l);
 }
 
 static void
 write_acquire_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
   acquire(&rwlk->l);
+  rwlk->waiting_writers++;
+  while (rwlk->readers != 0) {
+    release(&rwlk->l);
+    // Yield so that readers holding the lock can release it.
+    for (volatile int k = 0; k < 100; k++)
+      ;
+    acquire(&rwlk->l);
+  }
+  rwlk->readers = -1;
+  rwlk->waiting_writers--;
+  release(&rwlk->l);
 }
 
 static void
 write_release_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
+  acquire(&rwlk->l);
+  rwlk->readers = 0;
   release(&rwlk->l);
 }
 
@@ -182,6 +206,8 @@ initrwlock(struct rwspinlock *rwlk)
 {
   // Replace this with your implementation.
   initlock(&rwlk->l, "rwlk");
+  rwlk->readers = 0;
+  rwlk->waiting_writers = 0;
 }
 
 // Test rwspinlock implementation.

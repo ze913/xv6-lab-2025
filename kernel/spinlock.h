@@ -15,6 +15,8 @@ struct spinlock {
 // Reader-writer lock.
 struct rwspinlock {
   // Replace this with your implementation.
-  struct spinlock l;
+  struct spinlock l;         // 保护内部状态的低级互斥锁
+  int readers;               // 当前活跃的读者数量（或 -1 表示写者持有）
+  int waiting_writers;       // 等待中的写者数量
 };
 #endif

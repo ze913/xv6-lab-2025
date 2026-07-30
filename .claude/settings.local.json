@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(///wsl.localhost/Ubuntu/home/**)",
+      "Bash(make clean *)",
+      "Bash(apt list *)",
+      "Bash(wsl make *)",
+      "Bash(wsl bash *)"
+    ]
+  }
+}
