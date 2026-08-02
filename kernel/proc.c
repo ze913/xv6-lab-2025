@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "fcntl.h"
 
 struct cpu cpus[NCPU];
 
@@ -279,6 +280,14 @@ kfork(void)
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
 
+  // Copy VMA regions from parent to child.
+  for(i = 0; i < NVMA; i++){
+    if(p->vmas[i].used){
+      np->vmas[i] = p->vmas[i];
+      np->vmas[i].f = filedup(p->vmas[i].f);
+    }
+  }
+
   // increment reference counts on open file descriptors.
   for(i = 0; i < NOFILE; i++)
     if(p->ofile[i])
@@ -327,6 +336,24 @@ kexit(int status)
 
   if(p == initproc)
     panic("init exiting");
+
+  // Unmap and clean up all VMA regions.
+  for(int i = 0; i < NVMA; i++){
+    struct vma *v = &p->vmas[i];
+    if(v->used){
+      // Write back dirty pages for MAP_SHARED mappings.
+      if(v->flags & MAP_SHARED)
+        writeback_dirty_pages(v, v->addr, v->len);
+      // Unmap all pages in the VMA range.
+      uint64 start = PGROUNDDOWN(v->addr);
+      uint64 end = PGROUNDUP(v->addr + v->len);
+      for(uint64 va = start; va < end; va += PGSIZE){
+        uvmunmap(p->pagetable, va, 1, 1);
+      }
+      fileclose(v->f);
+      v->used = 0;
+    }
+  }
 
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){

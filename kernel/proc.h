@@ -1,3 +1,15 @@
+#define NVMA 16  // 每个进程最多 16 个 VMA
+
+struct vma {
+  int used;               // 该 VMA 条目是否被使用
+  uint64 addr;            // 映射的起始虚拟地址
+  uint64 len;             // 映射长度（字节）
+  int prot;               // 权限标志：PROT_READ / PROT_WRITE
+  int flags;              // MAP_SHARED / MAP_PRIVATE
+  struct file *f;         // 被映射的文件的指针
+  uint64 offset;          // 文件内偏移（本实验中始终为 0）
+};
+
 // Saved registers for kernel context switches.
 struct context {
   uint64 ra;
@@ -104,4 +116,5 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+  struct vma vmas[NVMA];   // VMA 数组
 };

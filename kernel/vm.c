@@ -5,8 +5,11 @@
 #include "riscv.h"
 #include "defs.h"
 #include "spinlock.h"
+#include "sleeplock.h"
 #include "proc.h"
 #include "fs.h"
+#include "file.h"
+#include "fcntl.h"
 
 /*
  * the kernel's page table.
@@ -455,17 +458,88 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
   uint64 mem;
   struct proc *p = myproc();
 
+  if (va >= p->sz && va < TRAPFRAME) {
+    // va 在 heap 之上但在 trapframe 之下 → 可能是 mmap 区域
+    struct vma *v = find_vma(p, va);
+    if (v == 0)
+      return 0;
+    return handle_mmap_fault(v, va);
+  }
+
   if (va >= p->sz)
     return 0;
+
   va = PGROUNDDOWN(va);
-  if(ismapped(pagetable, va)) {
+  if (ismapped(pagetable, va))
+    return 0;
+
+  // 原有的 lazy sbrk 逻辑
+  mem = (uint64)kalloc();
+  if (mem == 0)
+    return 0;
+  memset((void *)mem, 0, PGSIZE);
+  if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
+    kfree((void *)mem);
     return 0;
   }
-  mem = (uint64) kalloc();
-  if(mem == 0)
+  return mem;
+}
+
+// 查找包含 va 的 VMA
+struct vma*
+find_vma(struct proc *p, uint64 va)
+{
+  for (struct vma *v = p->vmas; v < &p->vmas[NVMA]; v++) {
+    if (v->used && va >= v->addr && va < v->addr + v->len)
+      return v;
+  }
+  return 0;
+}
+
+uint64
+handle_mmap_fault(struct vma *v, uint64 va)
+{
+  uint64 mem;
+  struct proc *p = myproc();
+  struct file *f = v->f;
+
+  va = PGROUNDDOWN(va);
+
+  // 页面已映射就不要再映射了（例如写入只读映射→重复缺页→最终杀死进程）
+  if (ismapped(p->pagetable, va))
     return 0;
-  memset((void *) mem, 0, PGSIZE);
-  if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
+
+  mem = (uint64)kalloc();
+  if (mem == 0)
+    return 0;
+  memset((void *)mem, 0, PGSIZE);
+
+  // 从文件读取对应页内容
+  uint64 file_offset = v->offset + (va - v->addr);
+  int read_bytes = PGSIZE;
+
+  ilock(f->ip);
+  if (file_offset + read_bytes > f->ip->size)
+    read_bytes = f->ip->size - file_offset;
+  if (read_bytes < 0)
+    read_bytes = 0;
+
+  if (read_bytes > 0) {
+    if (readi(f->ip, 0, mem, file_offset, read_bytes) != read_bytes) {
+      iunlock(f->ip);
+      kfree((void *)mem);
+      return 0;
+    }
+  }
+  iunlock(f->ip);
+
+  // 设置 PTE 权限
+  int perm = PTE_U;
+  if (v->prot & PROT_READ)  perm |= PTE_R;
+  if (v->prot & PROT_WRITE) perm |= PTE_W;
+  if (v->prot & PROT_EXEC)  perm |= PTE_X;
+
+  if (mappages(p->pagetable, va, PGSIZE, mem, perm) != 0) {
     kfree((void *)mem);
     return 0;
   }

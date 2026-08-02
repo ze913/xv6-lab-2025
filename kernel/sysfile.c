@@ -8,6 +8,7 @@
 #include "riscv.h"
 #include "defs.h"
 #include "param.h"
+#include "memlayout.h"
 #include "stat.h"
 #include "spinlock.h"
 #include "proc.h"
@@ -502,4 +503,160 @@ sys_pipe(void)
     return -1;
   }
   return 0;
+}
+
+uint64
+sys_mmap(void)
+{
+  uint64 addr;
+  int len, prot, flags, fd;
+  off_t offset;
+  struct file *f;
+  struct proc *p = myproc();
+  struct vma *v;
+
+  // ① 获取参数
+  int offset_int;
+  argaddr(0, &addr);      // 始终为 0，内核选择 VA
+  argint(1, &len);
+  argint(2, &prot);
+  argint(3, &flags);
+  argint(4, &fd);
+  argint(5, &offset_int);
+  offset = offset_int;
+
+  // ② 参数检查
+  if (len <= 0 || addr != 0 || offset != 0)
+    return 0xffffffffffffffff;
+
+  if (fd < 0 || fd >= NOFILE)
+    return 0xffffffffffffffff;
+
+  // 文件以只读打开时，不能 MAP_SHARED + PROT_WRITE
+  f = p->ofile[fd];
+  if (f == 0)
+    return 0xffffffffffffffff;
+  if (f->readable == 0 && (prot & PROT_READ))
+    return 0xffffffffffffffff;
+  if (f->writable == 0 && (prot & PROT_WRITE) && (flags & MAP_SHARED))
+    return 0xffffffffffffffff;
+
+  // ③ 找空闲 VMA
+  for (v = p->vmas; v < &p->vmas[NVMA]; v++) {
+    if (!v->used) break;
+  }
+  if (v == &p->vmas[NVMA])
+    return 0xffffffffffffffff;  // 无空闲 VMA
+
+  // ④ 选择虚拟地址：从 TRAPFRAME 向下生长
+  //    将映射长度向上取整到页边界
+  uint64 map_len = PGROUNDUP(len);
+  uint64 va = PGROUNDDOWN(TRAPFRAME - map_len);
+
+  // 确保新区域不跟已有的 VMA 重叠，放在已有 mmap 区域之下
+  for (struct vma *tmp = p->vmas; tmp < &p->vmas[NVMA]; tmp++) {
+    if (tmp->used && tmp->addr < va + map_len &&
+        tmp->addr + tmp->len > va) {
+      // 有重叠，移到该 VMA 下方
+      va = PGROUNDDOWN(tmp->addr - map_len);
+      // 重新从头扫描，因为移动后可能又跟其他 VMA 重叠
+      tmp = p->vmas - 1;  // 循环末尾 ++ 后从 p->vmas[0] 重新开始
+    }
+  }
+
+  // 确保 mmap 区域不会与进程 heap (p->sz) 重叠
+  if (va < PGROUNDUP(p->sz))
+    return 0xffffffffffffffff;
+
+  // ⑤ 填充 VMA
+  v->used = 1;
+  v->addr = va;
+  v->len = len;
+  v->prot = prot;
+  v->flags = flags;
+  v->f = filedup(f);
+  v->offset = offset;
+
+  return va;
+}
+
+uint64
+sys_munmap(void)
+{
+  uint64 addr;
+  int len;
+  struct proc *p = myproc();
+
+  argaddr(0, &addr);
+  argint(1, &len);
+
+  if (len <= 0)
+    return -1;
+
+  struct vma *v = find_vma(p, addr);
+  if (v == 0)
+    return -1;
+
+  // 写回脏页（MAP_SHARED）
+  if (v->flags & MAP_SHARED) {
+    writeback_dirty_pages(v, addr, len);
+  }
+
+  // unmap 页面
+  uvmunmap(p->pagetable, PGROUNDDOWN(addr),
+           (PGROUNDUP(addr + len) - PGROUNDDOWN(addr)) / PGSIZE, 1);
+
+  // 更新或释放 VMA
+  if (addr == v->addr && len == v->len) {
+    // 完全 unmap → 释放 VMA
+    fileclose(v->f);
+    v->used = 0;
+  } else if (addr == v->addr) {
+    // unmap 开头部分
+    v->addr += len;
+    v->len -= len;
+    v->offset += len;
+  } else if (addr + len == v->addr + v->len) {
+    // unmap 结尾部分
+    v->len -= len;
+  } else {
+    // 中间打洞 → 本实验不需要支持
+    return -1;
+  }
+
+  return 0;
+}
+
+void
+writeback_dirty_pages(struct vma *v, uint64 start_va, int len)
+{
+  struct proc *p = myproc();
+  uint64 va;
+
+  for (va = PGROUNDDOWN(start_va);
+       va < start_va + len;
+       va += PGSIZE) {
+    pte_t *pte = walk(p->pagetable, va, 0);
+    if (pte == 0 || (*pte & PTE_V) == 0)
+      continue;
+
+    uint64 pa = PTE2PA(*pte);
+    uint64 file_offset = v->offset + (va - v->addr);
+    int write_bytes = PGSIZE;
+
+    // 不超过 VMA 映射范围
+    if (file_offset + write_bytes > v->offset + v->len)
+      write_bytes = (v->offset + v->len) - file_offset;
+    // 不超过文件大小
+    if (file_offset + write_bytes > v->f->ip->size)
+      write_bytes = v->f->ip->size - file_offset;
+    // 文件偏移合法才写回
+    if (write_bytes > 0) {
+      begin_op();
+      ilock(v->f->ip);
+      writei(v->f->ip, 0, pa, file_offset, write_bytes);
+      iunlock(v->f->ip);
+      end_op();
+    }
+  }
 }
